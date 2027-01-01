@@ -27,7 +27,7 @@ const ( // Define the fixed settings.
 	outputDirectory   = "PDFs"                                                                       // Folder that receives the PDF files.
 	databaseFileName  = "stihl.db"                                                                   // SQLite file that holds the product data.
 	apiBaseAddress    = "https://252092-stihl-b2camer.adobeioruntime.net/apis/us-b2c/productmanuals" // Common prefix of both endpoints.
-	searchCharacters  = "abcdefghijklmnopqrstuvwxyz0123456789 -."                                    // Characters used to build search terms.
+	searchCharacters  = "abcdefghijklmnopqrstuvwxyz0123456789"                                       // Characters used to build search terms.
 	requestsPerSecond = 5                                                                            // Maximum requests per second.
 	maximumAttempts   = 5                                                                            // Number of tries for each request.
 ) // End of the constants.
@@ -161,12 +161,12 @@ func (program *application) recordFailure(message string, key string, failure er
 	program.failedOperations++                        // Count the failure.
 } // End of recordFailure.
 
-func (program *application) searchProducts(applicationContext context.Context, searchTerm string) int { // Run one search and handle new products.
+func (program *application) searchProducts(applicationContext context.Context, searchTerm string) { // Run one search and handle new products.
 	var response suggestionsResponse                                                                       // Hold the result.
 	requestAddress := apiBaseAddress + "/suggests?productName=" + url.QueryEscape(searchTerm)              // Build the address.
 	if fetchError := program.fetchJSON(applicationContext, requestAddress, &response); fetchError != nil { // Fetch it.
 		program.recordFailure("search failed", searchTerm, fetchError) // Record the failure.
-		return 0                                                       // No results.
+		return                                                         // Skip this term.
 	} // End of the fetch check.
 	for _, suggestion := range response.ProductManualsSuggests { // Visit every product.
 		if suggestion.MaterialNumber == "" { // Skip unusable entries.
@@ -182,32 +182,25 @@ func (program *application) searchProducts(applicationContext context.Context, s
 			program.processProduct(applicationContext, suggestion.MaterialNumber)                                                                         // Download its manuals now.
 		} // End of the new product check.
 	} // End of the product loop.
-	return len(response.ProductManualsSuggests) // Return the number of matches.
 } // End of searchProducts.
 
 func (program *application) discoverProducts(applicationContext context.Context) { // Try every three character term.
-	characters := searchCharacters                                                           // Characters to combine.
-	upperCount := program.searchProducts(applicationContext, "MSA")                          // Probe with upper case.
-	lowerCount := program.searchProducts(applicationContext, "msa")                          // Probe with lower case.
-	slog.Info("case probe finished", "upperResults", upperCount, "lowerResults", lowerCount) // Log the finding.
-	if upperCount != lowerCount {                                                            // Case appears to matter.
-		characters += strings.ToUpper("abcdefghijklmnopqrstuvwxyz") // Add upper case letters.
-	} // End of the case check.
-	completedSearches := 0                      // Number of terms searched.
-	for _, firstCharacter := range characters { // Choose the first character.
-		for _, secondCharacter := range characters { // Choose the second character.
-			for _, thirdCharacter := range characters { // Choose the third character.
+	characterCount := len(searchCharacters)                           // Number of characters to combine.
+	totalSearches := characterCount * characterCount * characterCount // Number of possible terms.
+	completedSearches := 0                                            // Number of terms searched.
+	startTime := time.Now()                                           // Used to estimate the remaining time.
+	for _, firstCharacter := range searchCharacters {                 // Choose the first character.
+		for _, secondCharacter := range searchCharacters { // Choose the second character.
+			for _, thirdCharacter := range searchCharacters { // Choose the third character.
 				if applicationContext.Err() != nil { // The user stopped the program.
 					return // Stop searching.
 				} // End of the stop check.
 				searchTerm := string([]rune{firstCharacter, secondCharacter, thirdCharacter}) // Join the characters.
-				if strings.TrimSpace(searchTerm) != searchTerm {                              // The server may trim these.
-					continue // Skip the term.
-				} // End of the space check.
-				program.searchProducts(applicationContext, searchTerm) // Run the search.
-				completedSearches++                                    // Count it.
-				if completedSearches%500 == 0 {                        // Report progress regularly.
-					slog.Info("search progress", "completed", completedSearches) // Log progress.
+				program.searchProducts(applicationContext, searchTerm)                        // Run the search.
+				completedSearches++                                                           // Count it.
+				if completedSearches%500 == 0 {                                               // Report progress regularly.
+					remainingTime := time.Since(startTime) / time.Duration(completedSearches) * time.Duration(max(totalSearches-completedSearches, 0))  // Estimate from the average.
+					slog.Info("search progress", "completed", completedSearches, "total", totalSearches, "remaining", remainingTime.Round(time.Minute)) // Log progress.
 				} // End of the progress check.
 			} // End of the third loop.
 		} // End of the second loop.
