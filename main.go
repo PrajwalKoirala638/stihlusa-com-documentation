@@ -65,9 +65,12 @@ type application struct { // Shared state of the program.
 	failedOperations int          // Number of operations that failed.
 } // End of application.
 
-const databaseSchema = ` -- Statements that create the tables.
-CREATE TABLE products (material_number TEXT PRIMARY KEY, product_name TEXT NOT NULL); -- Discovered products.
-CREATE TABLE manuals ( -- One row for each manual of a product.
+const databaseSchema = ` -- Statements that create missing tables.
+CREATE TABLE IF NOT EXISTS searches (search_term TEXT PRIMARY KEY, response TEXT NOT NULL); -- Terms already searched.
+CREATE TABLE IF NOT EXISTS documents (material_number TEXT PRIMARY KEY, response TEXT NOT NULL); -- Saved document responses.
+CREATE TABLE IF NOT EXISTS products (material_number TEXT PRIMARY KEY, product_name TEXT NOT NULL); -- Discovered products.
+CREATE TABLE IF NOT EXISTS completed_products (material_number TEXT PRIMARY KEY); -- Products with all manuals downloaded.
+CREATE TABLE IF NOT EXISTS manuals ( -- One row for each manual of a product.
 	material_number TEXT NOT NULL, -- Owning product.
 	document_id TEXT, -- Document identifier.
 	document_description TEXT, -- Manual description.
@@ -81,21 +84,12 @@ CREATE TABLE manuals ( -- One row for each manual of a product.
 ); -- End of the manuals table.
 ` // End of the schema.
 
-func openDatabase() (*sql.DB, error) { // Delete the old database and create a fresh one.
-	for _, oldFile := range []string{databaseFileName, databaseFileName + "-journal"} { // Old database and any leftover journal.
-		removeError := os.Remove(oldFile)                                  // Delete the file.
-		if removeError != nil && !errors.Is(removeError, os.ErrNotExist) { // A missing file is fine.
-			return nil, removeError // Stop rather than reuse old data.
-		} // End of the removal check.
-		if removeError == nil { // A file was deleted.
-			slog.Debug("deleted old database file", "file", oldFile) // Log it.
-		} // End of the deletion log check.
-	} // End of the removal loop.
+func openDatabase() (*sql.DB, error) { // Open the database, keeping data from earlier runs.
 	database, openError := sql.Open("sqlite", databaseFileName) // Prepare the connection.
 	if openError != nil {                                       // Check for failure.
 		return nil, openError // Report it.
 	} // End of the open check.
-	if _, schemaError := database.Exec(databaseSchema); schemaError != nil { // Create the tables.
+	if _, schemaError := database.Exec(databaseSchema); schemaError != nil { // Create missing tables.
 		database.Close()        // Release the database.
 		return nil, schemaError // Report the failure.
 	} // End of the schema check.
@@ -144,13 +138,17 @@ func (program *application) sendRequest(applicationContext context.Context, requ
 	return nil, lastError // Report the final failure.
 } // End of sendRequest.
 
-func (program *application) fetchJSON(applicationContext context.Context, requestAddress string, destination any) error { // Fetch and decode a response.
+func (program *application) fetchJSON(applicationContext context.Context, requestAddress string, destination any) (string, error) { // Fetch and decode a response.
 	response, requestError := program.sendRequest(applicationContext, requestAddress) // Call the API.
 	if requestError != nil {                                                          // Check for failure.
-		return requestError // Report it.
+		return "", requestError // Report it.
 	} // End of the request check.
-	defer response.Body.Close()                               // Close the body when done.
-	return json.NewDecoder(response.Body).Decode(destination) // Decode the body.
+	defer response.Body.Close()                          // Close the body when done.
+	responseBody, readError := io.ReadAll(response.Body) // Read the whole body.
+	if readError != nil {                                // Check for failure.
+		return "", readError // Report it.
+	} // End of the read check.
+	return string(responseBody), json.Unmarshal(responseBody, destination) // Decode and return the body.
 } // End of fetchJSON.
 
 func (program *application) recordFailure(message string, key string, failure error) { // Log and count a failure.
@@ -161,33 +159,71 @@ func (program *application) recordFailure(message string, key string, failure er
 	program.failedOperations++                        // Count the failure.
 } // End of recordFailure.
 
-func (program *application) searchProducts(applicationContext context.Context, searchTerm string) { // Run one search and handle new products.
-	var response suggestionsResponse                                                                       // Hold the result.
-	requestAddress := apiBaseAddress + "/suggests?productName=" + url.QueryEscape(searchTerm)              // Build the address.
-	if fetchError := program.fetchJSON(applicationContext, requestAddress, &response); fetchError != nil { // Fetch it.
+func (program *application) searchProducts(applicationContext context.Context, searchTerm string) bool { // Search one term unless already done.
+	var alreadySearched bool                                                                                                                                           // Whether the term is in the database.
+	if queryError := program.database.QueryRow("SELECT EXISTS (SELECT 1 FROM searches WHERE search_term = ?)", searchTerm).Scan(&alreadySearched); queryError != nil { // Check the cache.
+		program.recordFailure("could not read search cache", searchTerm, queryError) // Record the failure.
+		return false                                                                 // No request was made.
+	} // End of the query check.
+	if alreadySearched { // This term was done before.
+		slog.Debug("skipping searched term", "searchTerm", searchTerm) // Log the skip.
+		return false                                                   // No request was made.
+	} // End of the cache check.
+	var response suggestionsResponse                                                             // Hold the result.
+	requestAddress := apiBaseAddress + "/suggests?productName=" + url.QueryEscape(searchTerm)    // Build the address.
+	responseBody, fetchError := program.fetchJSON(applicationContext, requestAddress, &response) // Fetch it.
+	if fetchError != nil {                                                                       // Check for failure.
 		program.recordFailure("search failed", searchTerm, fetchError) // Record the failure.
-		return                                                         // Skip this term.
+		return true                                                    // A request was made.
 	} // End of the fetch check.
 	for _, suggestion := range response.ProductManualsSuggests { // Visit every product.
 		if suggestion.MaterialNumber == "" { // Skip unusable entries.
 			continue // Move to the next one.
 		} // End of the empty check.
-		result, insertError := program.database.Exec("INSERT OR IGNORE INTO products (material_number, product_name) VALUES (?, ?)", suggestion.MaterialNumber, suggestion.ProductName) // Save new products only.
-		if insertError != nil {                                                                                                                                                         // Check for failure.
+		if _, insertError := program.database.Exec("INSERT OR IGNORE INTO products (material_number, product_name) VALUES (?, ?)", suggestion.MaterialNumber, suggestion.ProductName); insertError != nil { // Save the product.
 			program.recordFailure("could not save product", suggestion.MaterialNumber, insertError) // Record the failure.
-			continue                                                                                // Move to the next one.
+			return true                                                                             // Leave the term unsaved so it is retried.
 		} // End of the insert check.
-		if addedRows, countError := result.RowsAffected(); countError == nil && addedRows > 0 { // This product is new.
-			slog.Info("discovered product", "materialNumber", suggestion.MaterialNumber, "productName", suggestion.ProductName, "searchTerm", searchTerm) // Log it.
-			program.processProduct(applicationContext, suggestion.MaterialNumber)                                                                         // Download its manuals now.
-		} // End of the new product check.
 	} // End of the product loop.
+	if _, saveError := program.database.Exec("INSERT OR REPLACE INTO searches (search_term, response) VALUES (?, ?)", searchTerm, responseBody); saveError != nil { // Remember the term after its products are safe.
+		program.recordFailure("could not save search", searchTerm, saveError) // Record the failure.
+	} // End of the save check.
+	for _, suggestion := range response.ProductManualsSuggests { // Visit every product again.
+		if suggestion.MaterialNumber != "" { // Only usable entries.
+			program.processProduct(applicationContext, suggestion.MaterialNumber) // Download its manuals.
+		} // End of the usable check.
+	} // End of the download loop.
+	return true // A request was made.
 } // End of searchProducts.
+
+func (program *application) resumeProducts(applicationContext context.Context) error { // Finish products left over from an earlier run.
+	rows, queryError := program.database.Query("SELECT material_number FROM products WHERE material_number NOT IN (SELECT material_number FROM completed_products)") // Find unfinished products.
+	if queryError != nil {                                                                                                                                           // Check for failure.
+		return queryError // Report it.
+	} // End of the query check.
+	defer rows.Close()           // Release the rows.
+	var materialNumbers []string // Unfinished products.
+	for rows.Next() {            // Visit every row.
+		var materialNumber string                                      // Hold one identifier.
+		if scanError := rows.Scan(&materialNumber); scanError != nil { // Read it.
+			return scanError // Report the failure.
+		} // End of the scan check.
+		materialNumbers = append(materialNumbers, materialNumber) // Keep it.
+	} // End of the row loop.
+	if rowsError := errors.Join(rows.Err(), rows.Close()); rowsError != nil { // Finish reading before writing.
+		return rowsError // Report the failure.
+	} // End of the rows check.
+	for _, materialNumber := range materialNumbers { // Visit every unfinished product.
+		program.processProduct(applicationContext, materialNumber) // Download its manuals.
+	} // End of the resume loop.
+	return nil // Report success.
+} // End of resumeProducts.
 
 func (program *application) discoverProducts(applicationContext context.Context) { // Try every three character term.
 	characterCount := len(searchCharacters)                           // Number of characters to combine.
 	totalSearches := characterCount * characterCount * characterCount // Number of possible terms.
 	completedSearches := 0                                            // Number of terms searched.
+	requestedSearches := 0                                            // Number of terms sent to the API.
 	startTime := time.Now()                                           // Used to estimate the remaining time.
 	for _, firstCharacter := range searchCharacters {                 // Choose the first character.
 		for _, secondCharacter := range searchCharacters { // Choose the second character.
@@ -196,10 +232,13 @@ func (program *application) discoverProducts(applicationContext context.Context)
 					return // Stop searching.
 				} // End of the stop check.
 				searchTerm := string([]rune{firstCharacter, secondCharacter, thirdCharacter}) // Join the characters.
-				program.searchProducts(applicationContext, searchTerm)                        // Run the search.
+				requested := program.searchProducts(applicationContext, searchTerm)           // Run the search.
 				completedSearches++                                                           // Count it.
-				if completedSearches%500 == 0 {                                               // Report progress regularly.
-					remainingTime := time.Since(startTime) / time.Duration(completedSearches) * time.Duration(max(totalSearches-completedSearches, 0))  // Estimate from the average.
+				if requested {                                                                // A request was made.
+					requestedSearches++ // Count the request.
+				} // End of the request count.
+				if requested && requestedSearches%500 == 0 { // Report progress regularly.                                               // Report progress regularly.
+					remainingTime := time.Since(startTime) / time.Duration(requestedSearches) * time.Duration(max(totalSearches-completedSearches, 0))  // Estimate from the average.
 					slog.Info("search progress", "completed", completedSearches, "total", totalSearches, "remaining", remainingTime.Round(time.Minute)) // Log progress.
 				} // End of the progress check.
 			} // End of the third loop.
@@ -250,15 +289,41 @@ func (program *application) downloadPDF(applicationContext context.Context, pdfA
 } // End of downloadPDF.
 
 func (program *application) processProduct(applicationContext context.Context, materialNumber string) { // Fetch manuals and download them.
-	var response documentsResponse                                                                         // Hold the result.
-	requestAddress := apiBaseAddress + "/document?materialNumber=" + url.QueryEscape(materialNumber)       // Build the address.
-	if fetchError := program.fetchJSON(applicationContext, requestAddress, &response); fetchError != nil { // Fetch it.
-		program.recordFailure("document request failed", materialNumber, fetchError) // Record the failure.
-		return                                                                       // Skip this product.
-	} // End of the fetch check.
+	if applicationContext.Err() != nil { // The user stopped the program.
+		return // Do nothing more.
+	} // End of the stop check.
+	var completed bool                                                                                                                                                             // Whether the product is finished.
+	if queryError := program.database.QueryRow("SELECT EXISTS (SELECT 1 FROM completed_products WHERE material_number = ?)", materialNumber).Scan(&completed); queryError != nil { // Check progress.
+		program.recordFailure("could not read product status", materialNumber, queryError) // Record the failure.
+		return                                                                             // Skip this product.
+	} // End of the query check.
+	if completed { // Nothing is left to do.
+		return // Skip this product.
+	} // End of the completion check.
+	failuresBefore := program.failedOperations                                                                                              // Used to detect new failures.
+	var response documentsResponse                                                                                                          // Hold the result.
+	var responseBody string                                                                                                                 // Saved or fetched body.
+	queryError := program.database.QueryRow("SELECT response FROM documents WHERE material_number = ?", materialNumber).Scan(&responseBody) // Check the cache.
+	if queryError == nil {                                                                                                                  // A saved response exists.
+		queryError = json.Unmarshal([]byte(responseBody), &response) // Decode it.
+	} else if errors.Is(queryError, sql.ErrNoRows) { // Nothing is saved yet.
+		requestAddress := apiBaseAddress + "/document?materialNumber=" + url.QueryEscape(materialNumber) // Build the address.
+		responseBody, queryError = program.fetchJSON(applicationContext, requestAddress, &response)      // Fetch it.
+		if queryError == nil {                                                                           // The response is valid.
+			_, queryError = program.database.Exec("INSERT INTO documents (material_number, response) VALUES (?, ?)", materialNumber, responseBody) // Save it.
+		} // End of the save step.
+	} // End of the cache check.
+	if queryError != nil { // Check for failure.
+		program.recordFailure("document request failed", materialNumber, queryError) // Record the failure.
+		return                                                                       // Retry on the next run.
+	} // End of the failure check.
 	if len(response.ProductManuals) == 0 { // The product has no manuals.
 		slog.Debug("no manuals available", "materialNumber", materialNumber) // Log it.
 	} // End of the empty check.
+	if _, deleteError := program.database.Exec("DELETE FROM manuals WHERE material_number = ?", materialNumber); deleteError != nil { // Avoid duplicate rows.
+		program.recordFailure("could not replace manuals", materialNumber, deleteError) // Record the failure.
+		return                                                                          // Retry on the next run.
+	} // End of the delete check.
 	for _, manual := range response.ProductManuals { // Visit every version and language.
 		_, insertError := program.database.Exec("INSERT INTO manuals (material_number, document_id, document_description, document_version, information_product_id, pdf_size, pdf_url, publication_date, publication_languages, thumbnail_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", materialNumber, manual.DocumentIdentifier, manual.DocumentDescription, manual.DocumentVersion, manual.InformationProductID, manual.PDFSize, manual.PDFURL, manual.PublicationDate, manual.PublicationLanguages, manual.ThumbnailURL) // Save the manual.
 		if insertError != nil {                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             // Check for failure.
@@ -271,13 +336,18 @@ func (program *application) processProduct(applicationContext context.Context, m
 			program.recordFailure("download failed", manual.PDFURL, downloadError) // Record the failure.
 		} // End of the download check.
 	} // End of the manual loop.
+	if applicationContext.Err() == nil && program.failedOperations == failuresBefore { // Everything succeeded.
+		if _, completeError := program.database.Exec("INSERT INTO completed_products (material_number) VALUES (?)", materialNumber); completeError != nil { // Mark it finished.
+			program.recordFailure("could not mark product finished", materialNumber, completeError) // Record the failure.
+		} // End of the save check.
+	} // End of the success check.
 } // End of processProduct.
 
 func run() error { // Set up and execute the program.
 	if directoryError := os.MkdirAll(outputDirectory, 0o755); directoryError != nil { // Create the PDF folder.
 		return directoryError // Report the failure.
 	} // End of the create check.
-	database, databaseError := openDatabase() // Create a fresh database.
+	database, databaseError := openDatabase() // Open or create the database.
 	if databaseError != nil {                 // Check for failure.
 		return databaseError // Report it.
 	} // End of the check.
@@ -289,7 +359,10 @@ func run() error { // Set up and execute the program.
 		rateLimiter: time.NewTicker(time.Second / requestsPerSecond), // Create the throttle.
 		database:    database,                                        // Attach the database.
 	} // End of the state.
-	defer program.rateLimiter.Stop()                                                                            // Stop the ticker on exit.
+	defer program.rateLimiter.Stop()                                                   // Stop the ticker on exit.
+	if resumeError := program.resumeProducts(applicationContext); resumeError != nil { // Finish earlier downloads first.
+		return resumeError // Report the failure.
+	} // End of the resume check.
 	program.discoverProducts(applicationContext)                                                                // Find products and download manuals.
 	slog.Info("finished", "failures", program.failedOperations, "interrupted", applicationContext.Err() != nil) // Summarise.
 	return nil                                                                                                  // Report success.
