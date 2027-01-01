@@ -2,12 +2,12 @@
 package main // Declare the executable package.
 
 import ( // Import the standard library packages.
-	"bufio"         // Read the cache files line by line.
+	"bufio"         // Buffer the PDF download stream.
 	"bytes"         // Check the PDF file signature.
 	"context"       // Cancel work when the user stops the program.
-	"encoding/json" // Decode API responses and encode output files.
+	"database/sql"  // Talk to the database.
+	"encoding/json" // Decode API responses.
 	"errors"        // Create and inspect error values.
-	"flag"          // Read command line settings.
 	"fmt"           // Format text and errors.
 	"io"            // Copy response data.
 	"log/slog"      // Write structured log messages.
@@ -17,20 +17,19 @@ import ( // Import the standard library packages.
 	"os/signal"     // Listen for the interrupt signal.
 	"path"          // Extract file names from URL paths.
 	"path/filepath" // Build operating system file paths.
-	"sort"          // Sort the output for stable results.
 	"strings"       // Manipulate text.
-	"sync"          // Coordinate goroutines.
 	"time"          // Control delays and timeouts.
+
+	_ "modernc.org/sqlite" // Register the pure Go SQLite driver.
 ) // End of the import list.
 
 const ( // Define the fixed settings.
-	outputDirectory       = "PDFs"          // Folder that receives the PDF files.
-	cacheDirectory        = "cache"         // Folder that stores API responses between runs.
-	productsFileName      = "products.json" // File that receives the collected product data.
-	maximumAttempts       = 5               // Number of tries for each request.
-	maximumTermLength     = 8               // Longest search term used when results are capped.
-	minimumResultCap      = 5               // Smallest result count that can be treated as a cap.
-	minimumCappedSearches = 2               // Number of searches at the maximum that indicates a cap.
+	outputDirectory   = "PDFs"                                                                       // Folder that receives the PDF files.
+	databaseFileName  = "stihl.db"                                                                   // SQLite file that holds the product data.
+	apiBaseAddress    = "https://252092-stihl-b2camer.adobeioruntime.net/apis/us-b2c/productmanuals" // Common prefix of both endpoints.
+	searchCharacters  = "abcdefghijklmnopqrstuvwxyz0123456789 -."                                    // Characters used to build search terms.
+	requestsPerSecond = 5                                                                            // Maximum requests per second.
+	maximumAttempts   = 5                                                                            // Number of tries for each request.
 ) // End of the constants.
 
 type productSuggestion struct { // One product returned by the suggestions API.
@@ -59,81 +58,49 @@ type documentsResponse struct { // Body returned by the documents API.
 	ProductManuals []productManual `json:"productManuals"` // Manuals for that product.
 } // End of documentsResponse.
 
-type productRecord struct { // One entry in the final output file.
-	MaterialNumber string          `json:"materialNumber"` // Unique product identifier.
-	ProductName    string          `json:"productName"`    // Human readable product name.
-	ProductManuals []productManual `json:"productManuals"` // All manuals for the product.
-} // End of productRecord.
-
-type cacheEntry struct { // One line in a cache file.
-	Key   string          `json:"key"`   // Search term or material number.
-	Value json.RawMessage `json:"value"` // Raw API response.
-} // End of cacheEntry.
-
-type responseCache struct { // Thread safe cache stored on disk.
-	mutex   sync.Mutex                 // Protects the map and the file.
-	entries map[string]json.RawMessage // Responses held in memory.
-	file    *os.File                   // Open file that receives new entries.
-} // End of responseCache.
-
 type application struct { // Shared state of the program.
-	httpClient       *http.Client              // Client used for every request.
-	rateLimiter      *time.Ticker              // Spaces out the requests.
-	apiBaseAddress   string                    // Common prefix of both endpoints.
-	refreshCache     bool                      // Ignore cached responses when true.
-	searchCache      *responseCache            // Cached suggestion responses (also tracks tested terms).
-	documentCache    *responseCache            // Cached document responses.
-	productMutex     sync.Mutex                // Protects the product map and failure counter.
-	products         map[string]*productRecord // Products keyed by material number.
-	productQueue     chan string               // Material numbers waiting for download.
-	failedOperations int                       // Number of operations that failed.
+	httpClient       *http.Client // Client used for every request.
+	rateLimiter      *time.Ticker // Spaces out the requests.
+	database         *sql.DB      // SQLite database with the product data.
+	failedOperations int          // Number of operations that failed.
 } // End of application.
 
-func openResponseCache(cacheFilePath string) (*responseCache, error) { // Load a cache file and open it for appending.
-	cache := &responseCache{entries: map[string]json.RawMessage{}}                          // Start with an empty cache.
-	file, openError := os.OpenFile(cacheFilePath, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644) // Open or create the file.
-	if openError != nil {                                                                   // Check whether opening failed.
-		return nil, openError // Report the failure.
+const databaseSchema = ` -- Statements that create the tables.
+CREATE TABLE products (material_number TEXT PRIMARY KEY, product_name TEXT NOT NULL); -- Discovered products.
+CREATE TABLE manuals ( -- One row for each manual of a product.
+	material_number TEXT NOT NULL, -- Owning product.
+	document_id TEXT, -- Document identifier.
+	document_description TEXT, -- Manual description.
+	document_version TEXT, -- Document version.
+	information_product_id TEXT, -- Information product identifier.
+	pdf_size TEXT, -- Size in bytes.
+	pdf_url TEXT, -- Download address.
+	publication_date TEXT, -- Publication date.
+	publication_languages TEXT, -- Publication language.
+	thumbnail_url TEXT -- Thumbnail address.
+); -- End of the manuals table.
+` // End of the schema.
+
+func openDatabase() (*sql.DB, error) { // Delete the old database and create a fresh one.
+	for _, oldFile := range []string{databaseFileName, databaseFileName + "-journal"} { // Old database and any leftover journal.
+		removeError := os.Remove(oldFile)                                  // Delete the file.
+		if removeError != nil && !errors.Is(removeError, os.ErrNotExist) { // A missing file is fine.
+			return nil, removeError // Stop rather than reuse old data.
+		} // End of the removal check.
+		if removeError == nil { // A file was deleted.
+			slog.Debug("deleted old database file", "file", oldFile) // Log it.
+		} // End of the deletion log check.
+	} // End of the removal loop.
+	database, openError := sql.Open("sqlite", databaseFileName) // Prepare the connection.
+	if openError != nil {                                       // Check for failure.
+		return nil, openError // Report it.
 	} // End of the open check.
-	scanner := bufio.NewScanner(file)                   // Create a line reader.
-	scanner.Buffer(make([]byte, 64*1024), 32*1024*1024) // Allow very long lines.
-	for scanner.Scan() {                                // Visit every line.
-		var entry cacheEntry                                                   // Hold the decoded line.
-		if json.Unmarshal(scanner.Bytes(), &entry) == nil && entry.Key != "" { // Skip blank or half written lines.
-			cache.entries[entry.Key] = entry.Value // Remember the response.
-		} // End of the decode check.
-	} // End of the line loop.
-	if scanError := scanner.Err(); scanError != nil { // Check for a reading failure.
-		file.Close()          // Release the file.
-		return nil, scanError // Report the failure.
-	} // End of the scan check.
-	if _, writeError := file.WriteString("\n"); writeError != nil { // Separate new entries from any half written line.
-		file.Close()           // Release the file.
-		return nil, writeError // Report the failure.
-	} // End of the write check.
-	cache.file = file // Keep the file for appending.
-	return cache, nil // Return the ready cache.
-} // End of openResponseCache.
-
-func (cache *responseCache) load(key string) (json.RawMessage, bool) { // Look up a cached response.
-	cache.mutex.Lock()                 // Lock the cache.
-	defer cache.mutex.Unlock()         // Unlock when done.
-	value, found := cache.entries[key] // Read the entry.
-	return value, found                // Return the result.
-} // End of load.
-
-func (cache *responseCache) store(key string, value json.RawMessage) { // Save a response.
-	cache.mutex.Lock()                                                            // Lock the cache.
-	defer cache.mutex.Unlock()                                                    // Unlock when done.
-	cache.entries[key] = value                                                    // Keep it in memory.
-	encodedEntry, encodeError := json.Marshal(cacheEntry{Key: key, Value: value}) // Encode one line.
-	if encodeError == nil {                                                       // Write only valid data.
-		_, encodeError = cache.file.Write(append(encodedEntry, '\n')) // Append the line to disk.
-	} // End of the write step.
-	if encodeError != nil { // Check for a failure.
-		slog.Warn("could not save cache entry", "key", key, "error", encodeError) // Log the problem.
-	} // End of the failure check.
-} // End of store.
+	if _, schemaError := database.Exec(databaseSchema); schemaError != nil { // Create the tables.
+		database.Close()        // Release the database.
+		return nil, schemaError // Report the failure.
+	} // End of the schema check.
+	return database, nil // Return the ready database.
+} // End of openDatabase.
 
 func (program *application) sendRequest(applicationContext context.Context, requestAddress string) (*http.Response, error) { // GET with throttling and retries.
 	var lastError error                                                         // Remember the latest failure.
@@ -177,25 +144,13 @@ func (program *application) sendRequest(applicationContext context.Context, requ
 	return nil, lastError // Report the final failure.
 } // End of sendRequest.
 
-func (program *application) fetchJSON(applicationContext context.Context, cache *responseCache, key, requestAddress string, destination any) error { // Fetch and decode a response.
-	if cachedValue, found := cache.load(key); found && !program.refreshCache { // Use the cache when allowed.
-		slog.Debug("using cached response", "key", key) // Log the cache hit.
-		return json.Unmarshal(cachedValue, destination) // Decode the cached data.
-	} // End of the cache check.
+func (program *application) fetchJSON(applicationContext context.Context, requestAddress string, destination any) error { // Fetch and decode a response.
 	response, requestError := program.sendRequest(applicationContext, requestAddress) // Call the API.
 	if requestError != nil {                                                          // Check for failure.
 		return requestError // Report it.
 	} // End of the request check.
-	defer response.Body.Close()                          // Close the body when done.
-	responseBody, readError := io.ReadAll(response.Body) // Read the whole body.
-	if readError != nil {                                // Check for failure.
-		return readError // Report it.
-	} // End of the read check.
-	if decodeError := json.Unmarshal(responseBody, destination); decodeError != nil { // Decode the body.
-		return fmt.Errorf("invalid JSON: %w", decodeError) // Report bad data.
-	} // End of the decode check.
-	cache.store(key, responseBody) // Cache only valid responses.
-	return nil                     // Report success.
+	defer response.Body.Close()                               // Close the body when done.
+	return json.NewDecoder(response.Body).Decode(destination) // Decode the body.
 } // End of fetchJSON.
 
 func (program *application) recordFailure(message string, key string, failure error) { // Log and count a failure.
@@ -203,153 +158,60 @@ func (program *application) recordFailure(message string, key string, failure er
 		return // Ignore it.
 	} // End of the cancel check.
 	slog.Error(message, "key", key, "error", failure) // Log the failure.
-	program.productMutex.Lock()                       // Lock the counter.
 	program.failedOperations++                        // Count the failure.
-	program.productMutex.Unlock()                     // Unlock the counter.
 } // End of recordFailure.
 
-func (program *application) searchProducts(applicationContext context.Context, searchTerm string) []productSuggestion { // Run one search.
-	var response suggestionsResponse                                                                                                        // Hold the result.
-	requestAddress := program.apiBaseAddress + "/suggests?productName=" + url.QueryEscape(searchTerm)                                       // Build the address.
-	if fetchError := program.fetchJSON(applicationContext, program.searchCache, searchTerm, requestAddress, &response); fetchError != nil { // Fetch it.
+func (program *application) searchProducts(applicationContext context.Context, searchTerm string) int { // Run one search and handle new products.
+	var response suggestionsResponse                                                                       // Hold the result.
+	requestAddress := apiBaseAddress + "/suggests?productName=" + url.QueryEscape(searchTerm)              // Build the address.
+	if fetchError := program.fetchJSON(applicationContext, requestAddress, &response); fetchError != nil { // Fetch it.
 		program.recordFailure("search failed", searchTerm, fetchError) // Record the failure.
-		return nil                                                     // Return no products.
+		return 0                                                       // No results.
 	} // End of the fetch check.
 	for _, suggestion := range response.ProductManualsSuggests { // Visit every product.
 		if suggestion.MaterialNumber == "" { // Skip unusable entries.
 			continue // Move to the next one.
 		} // End of the empty check.
-		program.productMutex.Lock()                                    // Lock the product map.
-		_, alreadyKnown := program.products[suggestion.MaterialNumber] // Check for a duplicate.
-		if !alreadyKnown {                                             // This product is new.
-			program.products[suggestion.MaterialNumber] = &productRecord{MaterialNumber: suggestion.MaterialNumber, ProductName: suggestion.ProductName, ProductManuals: []productManual{}} // Store it.
-		} // End of the new product check.
-		program.productMutex.Unlock() // Unlock the product map.
-		if !alreadyKnown {            // Queue each product only once.
+		result, insertError := program.database.Exec("INSERT OR IGNORE INTO products (material_number, product_name) VALUES (?, ?)", suggestion.MaterialNumber, suggestion.ProductName) // Save new products only.
+		if insertError != nil {                                                                                                                                                         // Check for failure.
+			program.recordFailure("could not save product", suggestion.MaterialNumber, insertError) // Record the failure.
+			continue                                                                                // Move to the next one.
+		} // End of the insert check.
+		if addedRows, countError := result.RowsAffected(); countError == nil && addedRows > 0 { // This product is new.
 			slog.Info("discovered product", "materialNumber", suggestion.MaterialNumber, "productName", suggestion.ProductName, "searchTerm", searchTerm) // Log it.
-			select {                                                                                                                                      // Queue without blocking after a stop.
-			case program.productQueue <- suggestion.MaterialNumber: // Send to the downloader.
-			case <-applicationContext.Done(): // The program is stopping.
-			} // End of the queue step.
-		} // End of the queue check.
+			program.processProduct(applicationContext, suggestion.MaterialNumber)                                                                         // Download its manuals now.
+		} // End of the new product check.
 	} // End of the product loop.
-	return response.ProductManualsSuggests // Return the matches.
+	return len(response.ProductManualsSuggests) // Return the number of matches.
 } // End of searchProducts.
 
-func (program *application) runSearches(applicationContext context.Context, searchTerms []string, workerCount int) map[string]int { // Search many terms in parallel.
-	resultCounts := map[string]int{}                                    // Number of results for each term.
-	var resultMutex sync.Mutex                                          // Protects the result map.
-	var waitGroup sync.WaitGroup                                        // Tracks the workers.
-	termQueue := make(chan string)                                      // Delivers terms to workers.
-	for workerNumber := 0; workerNumber < workerCount; workerNumber++ { // Start the workers.
-		waitGroup.Add(1) // Count this worker.
-		go func() {      // Run in the background.
-			defer waitGroup.Done()              // Mark the worker finished.
-			for searchTerm := range termQueue { // Take terms until the queue closes.
-				suggestions := program.searchProducts(applicationContext, searchTerm) // Run the search.
-				resultMutex.Lock()                                                    // Lock the counts.
-				resultCounts[searchTerm] = len(suggestions)                           // Save the count.
-				resultMutex.Unlock()                                                  // Unlock the counts.
-			} // End of the term loop.
-		}() // Launch the worker.
-	} // End of the worker startup.
-	for termNumber, searchTerm := range searchTerms { // Feed every term.
-		if applicationContext.Err() != nil { // The user stopped the program.
-			break // Stop feeding.
-		} // End of the stop check.
-		if termNumber%500 == 0 { // Report progress regularly.
-			slog.Info("search progress", "completed", termNumber, "total", len(searchTerms)) // Log progress.
-		} // End of the progress check.
-		termQueue <- searchTerm // Hand the term to a worker.
-	} // End of the feed loop.
-	close(termQueue)    // Tell workers no more terms are coming.
-	waitGroup.Wait()    // Wait for all workers.
-	return resultCounts // Return the counts.
-} // End of runSearches.
-
-func generateSearchTerms(characters []string) []string { // Build every three character permutation with repetition.
-	var searchTerms []string                    // Collect the terms.
+func (program *application) discoverProducts(applicationContext context.Context) { // Try every three character term.
+	characters := searchCharacters                                                           // Characters to combine.
+	upperCount := program.searchProducts(applicationContext, "MSA")                          // Probe with upper case.
+	lowerCount := program.searchProducts(applicationContext, "msa")                          // Probe with lower case.
+	slog.Info("case probe finished", "upperResults", upperCount, "lowerResults", lowerCount) // Log the finding.
+	if upperCount != lowerCount {                                                            // Case appears to matter.
+		characters += strings.ToUpper("abcdefghijklmnopqrstuvwxyz") // Add upper case letters.
+	} // End of the case check.
+	completedSearches := 0                      // Number of terms searched.
 	for _, firstCharacter := range characters { // Choose the first character.
 		for _, secondCharacter := range characters { // Choose the second character.
 			for _, thirdCharacter := range characters { // Choose the third character.
-				searchTerm := firstCharacter + secondCharacter + thirdCharacter // Join them.
-				if strings.TrimSpace(searchTerm) == searchTerm {                // Skip terms the server may trim.
-					searchTerms = append(searchTerms, searchTerm) // Keep the term.
+				if applicationContext.Err() != nil { // The user stopped the program.
+					return // Stop searching.
+				} // End of the stop check.
+				searchTerm := string([]rune{firstCharacter, secondCharacter, thirdCharacter}) // Join the characters.
+				if strings.TrimSpace(searchTerm) != searchTerm {                              // The server may trim these.
+					continue // Skip the term.
 				} // End of the space check.
+				program.searchProducts(applicationContext, searchTerm) // Run the search.
+				completedSearches++                                    // Count it.
+				if completedSearches%500 == 0 {                        // Report progress regularly.
+					slog.Info("search progress", "completed", completedSearches) // Log progress.
+				} // End of the progress check.
 			} // End of the third loop.
 		} // End of the second loop.
 	} // End of the first loop.
-	return searchTerms // Return all terms.
-} // End of generateSearchTerms.
-
-func (program *application) discoverProducts(applicationContext context.Context, characterSet string, workerCount int) { // Find as many products as possible.
-	upperSuggestions := program.searchProducts(applicationContext, "MSA") // Probe with upper case.
-	lowerSuggestions := program.searchProducts(applicationContext, "msa") // Probe with lower case.
-	upperNumbers := map[string]bool{}                                     // Products found in upper case.
-	for _, suggestion := range upperSuggestions {                         // Visit upper case results.
-		upperNumbers[suggestion.MaterialNumber] = true // Remember each one.
-	} // End of the upper loop.
-	caseInsensitive := len(upperSuggestions) > 0 && len(upperSuggestions) == len(lowerSuggestions) // Compare the sizes.
-	for _, suggestion := range lowerSuggestions {                                                  // Compare the contents.
-		caseInsensitive = caseInsensitive && upperNumbers[suggestion.MaterialNumber] // Require the same products.
-	} // End of the comparison.
-	slog.Info("case probe finished", "caseInsensitive", caseInsensitive, "upperResults", len(upperSuggestions), "lowerResults", len(lowerSuggestions)) // Log the finding.
-	if !caseInsensitive && len(upperSuggestions) != len(lowerSuggestions) {                                                                            // Case appears to matter.
-		characterSet += strings.ToUpper(characterSet) // Add upper case characters.
-	} // End of the case check.
-	var characters []string                  // Unique characters to combine.
-	seenCharacters := map[rune]bool{}        // Characters already added.
-	for _, character := range characterSet { // Visit each character.
-		if !seenCharacters[character] { // Avoid duplicates.
-			seenCharacters[character] = true                   // Mark it as added.
-			characters = append(characters, string(character)) // Keep it.
-		} // End of the duplicate check.
-	} // End of the character loop.
-	searchTerms := generateSearchTerms(characters)                                               // Build the first round.
-	testedTerms := map[string]bool{}                                                             // Terms already scheduled.
-	resultCap := 0                                                                               // Detected maximum result count, zero if none.
-	for termLength := 3; len(searchTerms) > 0 && applicationContext.Err() == nil; termLength++ { // Deepen while needed.
-		slog.Info("starting search round", "termLength", termLength, "terms", len(searchTerms)) // Log the round.
-		resultCounts := program.runSearches(applicationContext, searchTerms, workerCount)       // Run the round.
-		if termLength == 3 {                                                                    // Detect a cap once.
-			largestCount, searchesAtLargest := 0, 0    // Track the maximum.
-			for _, resultCount := range resultCounts { // Visit every count.
-				if resultCount > largestCount { // Found a bigger result.
-					largestCount, searchesAtLargest = resultCount, 1 // Restart the tally.
-				} else if resultCount == largestCount { // Found another maximum.
-					searchesAtLargest++ // Count it.
-				} // End of the comparison.
-			} // End of the count loop.
-			if largestCount >= minimumResultCap && searchesAtLargest >= minimumCappedSearches { // Looks truncated.
-				resultCap = largestCount // Remember the cap.
-			} // End of the cap check.
-			slog.Info("result cap analysis", "largestCount", largestCount, "searchesAtLargest", searchesAtLargest, "assumedCap", resultCap) // Log it.
-		} // End of the detection step.
-		var longerTerms []string                             // Terms for the next round.
-		if resultCap > 0 && termLength < maximumTermLength { // Expansion is useful.
-			for _, searchTerm := range searchTerms { // Visit the finished terms.
-				if resultCounts[searchTerm] < resultCap { // This result was complete.
-					continue // No need to expand.
-				} // End of the completeness check.
-				for _, character := range characters { // Try every extension.
-					if character == " " { // Spaces are added together with a character below.
-						continue // Skip a bare space.
-					} // End of the space check.
-					extensions := []string{searchTerm + character, character + searchTerm} // Extend at both ends.
-					if seenCharacters[' '] {                                               // Spaces are allowed.
-						extensions = append(extensions, searchTerm+" "+character) // Reach multi word names.
-					} // End of the space extension.
-					for _, extension := range extensions { // Visit the new terms.
-						if !testedTerms[extension] { // Skip repeats.
-							testedTerms[extension] = true                // Mark it.
-							longerTerms = append(longerTerms, extension) // Schedule it.
-						} // End of the repeat check.
-					} // End of the extension loop.
-				} // End of the character loop.
-			} // End of the term loop.
-		} // End of the expansion.
-		searchTerms = longerTerms // Move to the next round.
-	} // End of the round loop.
 } // End of discoverProducts.
 
 func (program *application) downloadPDF(applicationContext context.Context, pdfAddress string) error { // Download one PDF.
@@ -395,23 +257,20 @@ func (program *application) downloadPDF(applicationContext context.Context, pdfA
 } // End of downloadPDF.
 
 func (program *application) processProduct(applicationContext context.Context, materialNumber string) { // Fetch manuals and download them.
-	var response documentsResponse                                                                                                                // Hold the result.
-	requestAddress := program.apiBaseAddress + "/document?materialNumber=" + url.QueryEscape(materialNumber)                                      // Build the address.
-	if fetchError := program.fetchJSON(applicationContext, program.documentCache, materialNumber, requestAddress, &response); fetchError != nil { // Fetch it.
+	var response documentsResponse                                                                         // Hold the result.
+	requestAddress := apiBaseAddress + "/document?materialNumber=" + url.QueryEscape(materialNumber)       // Build the address.
+	if fetchError := program.fetchJSON(applicationContext, requestAddress, &response); fetchError != nil { // Fetch it.
 		program.recordFailure("document request failed", materialNumber, fetchError) // Record the failure.
 		return                                                                       // Skip this product.
 	} // End of the fetch check.
 	if len(response.ProductManuals) == 0 { // The product has no manuals.
 		slog.Debug("no manuals available", "materialNumber", materialNumber) // Log it.
-		return                                                               // Nothing to download.
 	} // End of the empty check.
-	program.productMutex.Lock()                                               // Lock the product map.
-	program.products[materialNumber].ProductManuals = response.ProductManuals // Keep every version and language.
-	program.productMutex.Unlock()                                             // Unlock the product map.
-	for _, manual := range response.ProductManuals {                          // Visit every manual.
-		if applicationContext.Err() != nil { // The user stopped the program.
-			return // Stop downloading.
-		} // End of the stop check.
+	for _, manual := range response.ProductManuals { // Visit every version and language.
+		_, insertError := program.database.Exec("INSERT INTO manuals (material_number, document_id, document_description, document_version, information_product_id, pdf_size, pdf_url, publication_date, publication_languages, thumbnail_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", materialNumber, manual.DocumentIdentifier, manual.DocumentDescription, manual.DocumentVersion, manual.InformationProductID, manual.PDFSize, manual.PDFURL, manual.PublicationDate, manual.PublicationLanguages, manual.ThumbnailURL) // Save the manual.
+		if insertError != nil {                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             // Check for failure.
+			program.recordFailure("could not save manual", materialNumber, insertError) // Record the failure.
+		} // End of the insert check.
 		if manual.PDFURL == "" { // No download is offered.
 			continue // Move to the next manual.
 		} // End of the address check.
@@ -421,79 +280,26 @@ func (program *application) processProduct(applicationContext context.Context, m
 	} // End of the manual loop.
 } // End of processProduct.
 
-func (program *application) saveProducts() error { // Write the collected data.
-	program.productMutex.Lock()                                 // Lock the product map.
-	defer program.productMutex.Unlock()                         // Unlock when done.
-	records := make([]*productRecord, 0, len(program.products)) // Prepare a list.
-	for _, record := range program.products {                   // Visit every product.
-		records = append(records, record) // Add it.
-	} // End of the product loop.
-	sort.Slice(records, func(firstIndex, secondIndex int) bool { // Order the list.
-		return records[firstIndex].MaterialNumber < records[secondIndex].MaterialNumber // Compare identifiers.
-	}) // End of the sort.
-	encodedData, encodeError := json.MarshalIndent(records, "", "  ") // Encode readable JSON.
-	if encodeError != nil {                                           // Check for failure.
-		return encodeError // Report it.
-	} // End of the encode check.
-	slog.Info("saving product data", "file", productsFileName, "products", len(records)) // Log the save.
-	return os.WriteFile(productsFileName, encodedData, 0o644)                            // Write the file.
-} // End of saveProducts.
-
 func run() error { // Set up and execute the program.
-	characterSet := flag.String("characters", "abcdefghijklmnopqrstuvwxyz0123456789 -.", "characters used to build search terms")          // Character setting.
-	requestsPerSecond := flag.Int("rate", 5, "maximum requests per second")                                                                // Throttle setting.
-	workerCount := flag.Int("workers", 5, "parallel search workers")                                                                       // Concurrency setting.
-	refreshCache := flag.Bool("refresh", false, "ignore cached API responses")                                                             // Refresh setting.
-	apiBaseAddress := flag.String("api", "https://252092-stihl-b2camer.adobeioruntime.net/apis/us-b2c/productmanuals", "API base address") // Endpoint setting.
-	flag.Parse()                                                                                                                           // Read the command line.
-	if *requestsPerSecond < 1 || *requestsPerSecond > 100 || *workerCount < 1 {                                                            // Validate the settings.
-		return errors.New("rate must be 1-100 and workers at least 1") // Explain the limits.
-	} // End of the validation.
-	for _, directory := range []string{outputDirectory, cacheDirectory} { // Visit required folders.
-		if directoryError := os.MkdirAll(directory, 0o755); directoryError != nil { // Create the folder.
-			return directoryError // Report the failure.
-		} // End of the create check.
-	} // End of the folder loop.
-	searchCache, searchCacheError := openResponseCache(filepath.Join(cacheDirectory, "searches.jsonl")) // Open the search cache.
-	if searchCacheError != nil {                                                                        // Check for failure.
-		return searchCacheError // Report it.
+	if directoryError := os.MkdirAll(outputDirectory, 0o755); directoryError != nil { // Create the PDF folder.
+		return directoryError // Report the failure.
+	} // End of the create check.
+	database, databaseError := openDatabase() // Create a fresh database.
+	if databaseError != nil {                 // Check for failure.
+		return databaseError // Report it.
 	} // End of the check.
-	defer searchCache.file.Close()                                                                           // Close it on exit.
-	documentCache, documentCacheError := openResponseCache(filepath.Join(cacheDirectory, "documents.jsonl")) // Open the document cache.
-	if documentCacheError != nil {                                                                           // Check for failure.
-		return documentCacheError // Report it.
-	} // End of the check.
-	defer documentCache.file.Close()                                                            // Close it on exit.
+	defer database.Close()                                                                      // Close it on exit.
 	applicationContext, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt) // Cancel on Ctrl+C.
 	defer stopSignals()                                                                         // Release the signal handler.
 	program := &application{                                                                    // Assemble the shared state.
-		httpClient:     &http.Client{Timeout: 10 * time.Minute},                         // Allow large downloads.
-		rateLimiter:    time.NewTicker(time.Second / time.Duration(*requestsPerSecond)), // Create the throttle.
-		apiBaseAddress: strings.TrimRight(*apiBaseAddress, "/"),                         // Normalise the address.
-		refreshCache:   *refreshCache,                                                   // Apply the refresh setting.
-		searchCache:    searchCache,                                                     // Attach the search cache.
-		documentCache:  documentCache,                                                   // Attach the document cache.
-		products:       map[string]*productRecord{},                                     // Start with no products.
-		productQueue:   make(chan string, 100000),                                       // Let searching run ahead.
+		httpClient:  &http.Client{Timeout: 10 * time.Minute},         // Allow large downloads.
+		rateLimiter: time.NewTicker(time.Second / requestsPerSecond), // Create the throttle.
+		database:    database,                                        // Attach the database.
 	} // End of the state.
-	defer program.rateLimiter.Stop()         // Stop the ticker on exit.
-	downloadsFinished := make(chan struct{}) // Signals the end of downloading.
-	go func() {                              // Download while searching continues.
-		defer close(downloadsFinished)                     // Announce completion.
-		for materialNumber := range program.productQueue { // Take each discovered product.
-			if applicationContext.Err() == nil { // Keep working unless stopped.
-				program.processProduct(applicationContext, materialNumber) // Handle the product.
-			} // End of the stop check.
-		} // End of the queue loop.
-	}() // Launch the downloader.
-	program.discoverProducts(applicationContext, strings.ToLower(*characterSet), *workerCount) // Find products.
-	close(program.productQueue)                                                                // No more products will arrive.
-	<-downloadsFinished                                                                        // Wait for the downloads.
-	if saveError := program.saveProducts(); saveError != nil {                                 // Write the output file.
-		return saveError // Report the failure.
-	} // End of the save check.
-	slog.Info("finished", "products", len(program.products), "failures", program.failedOperations, "interrupted", applicationContext.Err() != nil) // Summarise.
-	return nil                                                                                                                                     // Report success.
+	defer program.rateLimiter.Stop()                                                                            // Stop the ticker on exit.
+	program.discoverProducts(applicationContext)                                                                // Find products and download manuals.
+	slog.Info("finished", "failures", program.failedOperations, "interrupted", applicationContext.Err() != nil) // Summarise.
+	return nil                                                                                                  // Report success.
 } // End of run.
 
 func main() { // Program entry point.
