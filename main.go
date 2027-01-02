@@ -1,4 +1,4 @@
-// Program main discovers STIHL products and downloads every product manual PDF.
+// Program main downloads the PDFs from three STIHL pages, then every product manual PDF.
 package main // Declare the executable package.
 
 import ( // Import the standard library packages.
@@ -9,6 +9,7 @@ import ( // Import the standard library packages.
 	"encoding/json" // Decode API responses.
 	"errors"        // Create and inspect error values.
 	"fmt"           // Format text and errors.
+	"html"          // Decode HTML entities in page links.
 	"io"            // Copy response data.
 	"log/slog"      // Write structured log messages.
 	"net/http"      // Send HTTP requests.
@@ -17,6 +18,7 @@ import ( // Import the standard library packages.
 	"os/signal"     // Listen for the interrupt signal.
 	"path"          // Extract file names from URL paths.
 	"path/filepath" // Build operating system file paths.
+	"regexp"        // Find download links in page HTML.
 	"strings"       // Manipulate text.
 	"time"          // Control delays and timeouts.
 
@@ -31,6 +33,14 @@ const ( // Define the fixed settings.
 	requestsPerSecond = 5                                                                            // Maximum requests per second.
 	maximumAttempts   = 5                                                                            // Number of tries for each request.
 ) // End of the constants.
+
+var downloadPageAddresses = []string{ // Pages that link to PDFs directly.
+	"https://www.stihlusa.com/en/support-events/safety/data-sheets", // Safety data sheets.
+	"https://www.stihlusa.com/en/discover/online-catalogs",          // Online catalogs.
+	"https://www.stihlusa.com/en/support-events/safety/manuals",     // Safety manuals.
+} // End of the page list.
+
+var downloadAddressPattern = regexp.MustCompile(`data-download-url\s*=\s*"([^"]+)"`) // Matches each download link.
 
 type productSuggestion struct { // One product returned by the suggestions API.
 	MaterialNumber string `json:"materialNumber"` // Unique product identifier.
@@ -159,6 +169,48 @@ func (program *application) recordFailure(message string, key string, failure er
 	program.failedOperations++                        // Count the failure.
 } // End of recordFailure.
 
+func (program *application) scrapeDownloadPage(applicationContext context.Context, pageAddress string) { // Download every PDF linked on one page.
+	baseAddress, parseError := url.Parse(pageAddress) // Used to complete relative links.
+	if parseError != nil {                            // Check for failure.
+		program.recordFailure("invalid page address", pageAddress, parseError) // Record the failure.
+		return                                                                 // Skip this page.
+	} // End of the parse check.
+	response, requestError := program.sendRequest(applicationContext, pageAddress) // Request the page.
+	if requestError != nil {                                                       // Check for failure.
+		program.recordFailure("page request failed", pageAddress, requestError) // Record the failure.
+		return                                                                  // Skip this page.
+	} // End of the request check.
+	defer response.Body.Close()                      // Close the body when done.
+	pageBody, readError := io.ReadAll(response.Body) // Read the whole page.
+	if readError != nil {                            // Check for failure.
+		program.recordFailure("page read failed", pageAddress, readError) // Record the failure.
+		return                                                            // Skip this page.
+	} // End of the read check.
+	matches := downloadAddressPattern.FindAllStringSubmatch(string(pageBody), -1) // Find all download links.
+	slog.Info("scraped page", "url", pageAddress, "links", len(matches))          // Log the link count.
+	if len(matches) == 0 {                                                        // The page layout may have changed.
+		program.recordFailure("no download links on page", pageAddress, errors.New("data-download-url not found")) // Record the failure.
+	} // End of the empty check.
+	for _, match := range matches { // Visit every link.
+		if applicationContext.Err() != nil { // The user stopped the program.
+			return // Stop downloading.
+		} // End of the stop check.
+		linkAddress, linkError := url.Parse(strings.TrimSpace(html.UnescapeString(match[1]))) // Parse the link.
+		if linkError != nil {                                                                 // Check for failure.
+			program.recordFailure("invalid download link", match[1], linkError) // Record the failure.
+			continue                                                            // Move to the next link.
+		} // End of the link check.
+		if !strings.HasSuffix(strings.ToLower(linkAddress.Path), ".pdf") { // Not a PDF link.
+			slog.Debug("skipping non-PDF link", "url", match[1]) // Log the skip.
+			continue                                             // Move to the next link.
+		} // End of the type check.
+		pdfAddress := baseAddress.ResolveReference(linkAddress).String()                                // Build the full address.
+		if downloadError := program.downloadPDF(applicationContext, pdfAddress); downloadError != nil { // Download it.
+			program.recordFailure("download failed", pdfAddress, downloadError) // Record the failure.
+		} // End of the download check.
+	} // End of the link loop.
+} // End of scrapeDownloadPage.
+
 func (program *application) searchProducts(applicationContext context.Context, searchTerm string) bool { // Search one term unless already done.
 	var alreadySearched bool                                                                                                                                           // Whether the term is in the database.
 	if queryError := program.database.QueryRow("SELECT EXISTS (SELECT 1 FROM searches WHERE search_term = ?)", searchTerm).Scan(&alreadySearched); queryError != nil { // Check the cache.
@@ -237,7 +289,7 @@ func (program *application) discoverProducts(applicationContext context.Context)
 				if requested {                                                                // A request was made.
 					requestedSearches++ // Count the request.
 				} // End of the request count.
-				if requested && requestedSearches%500 == 0 { // Report progress regularly.                                               // Report progress regularly.
+				if requested && requestedSearches%500 == 0 { // Report progress regularly.
 					remainingTime := time.Since(startTime) / time.Duration(requestedSearches) * time.Duration(max(totalSearches-completedSearches, 0))  // Estimate from the average.
 					slog.Info("search progress", "completed", completedSearches, "total", totalSearches, "remaining", remainingTime.Round(time.Minute)) // Log progress.
 				} // End of the progress check.
@@ -355,12 +407,15 @@ func run() error { // Set up and execute the program.
 	applicationContext, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt) // Cancel on Ctrl+C.
 	defer stopSignals()                                                                         // Release the signal handler.
 	program := &application{                                                                    // Assemble the shared state.
-		httpClient:  &http.Client{Timeout: 10 * time.Minute},         // Allow large downloads.
+		httpClient:  &http.Client{Timeout: time.Hour},                // Allow very large catalogs.
 		rateLimiter: time.NewTicker(time.Second / requestsPerSecond), // Create the throttle.
 		database:    database,                                        // Attach the database.
 	} // End of the state.
-	defer program.rateLimiter.Stop()                                                   // Stop the ticker on exit.
-	if resumeError := program.resumeProducts(applicationContext); resumeError != nil { // Finish earlier downloads first.
+	defer program.rateLimiter.Stop()                    // Stop the ticker on exit.
+	for _, pageAddress := range downloadPageAddresses { // Scrape the three pages first.
+		program.scrapeDownloadPage(applicationContext, pageAddress) // Download its PDFs.
+	} // End of the page loop.
+	if resumeError := program.resumeProducts(applicationContext); resumeError != nil { // Finish earlier downloads next.
 		return resumeError // Report the failure.
 	} // End of the resume check.
 	program.discoverProducts(applicationContext)                                                                // Find products and download manuals.
