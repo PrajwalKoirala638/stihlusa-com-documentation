@@ -5,7 +5,7 @@
 #    Unchanged PDFs are ignored.
 # 2. Uses the Git index as the "already compressed" marker.
 # 3. Stages all other files as they are. Ignore patterns belong in .gitignore.
-# 4. Pushes at 100 files, about 1 GB, or 12 hours, whichever comes first.
+# 4. Pushes at 100 files, about 1 GB, or 1 hour, whichever comes first.
 # 5. Commits before pulling. Retries failed pulls and pushes with a growing wait.
 # 6. Compresses a PDF only when it is completely downloaded: no .part file, unchanged for
 #    PDF_SETTLE_SECONDS and not seen open in another process.
@@ -751,25 +751,20 @@ log_lock = threading.RLock()  # keeps lines from different threads apart
 # In more detail: Every message goes through here, so all lines share one layout.
 #   Messages below the chosen level are dropped, passwords in web addresses are
 #   hidden and the plain-language explanation is added at the end.
-def write_log_message(level, message, caller_depth=1):  # print one log line
-    if (
-        LEVEL_NUMBERS.get(level, 2) < configuration.LOG_LEVEL_NUMBER
-    ):  # below the chosen level
-        return  # print nothing
+def write_log_message(level, message, caller_depth=1):  # print one log entry
+    if LEVEL_NUMBERS.get(level, 2) < configuration.LOG_LEVEL_NUMBER:
+        return
     with log_lock:  # one thread at a time
-        now = time.time()  # current time with fractions
-        timestamp = time.strftime(
-            "%Y-%m-%d %H:%M:%S", time.localtime(now)
-        )  # local date and time
-        milliseconds = int(now * 1000) % 1000  # for ordering fast events
-        function_name = sys._getframe(caller_depth).f_code.co_name  # who is logging
+        function_name = sys._getframe(caller_depth).f_code.co_name
+        text = f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{level}] {message}"
+        details = (
+            f"    (from {function_name}, {threading.current_thread().name}, "
+            f"process {os.getpid()})"
+        )
         if function_name in EXPLANATIONS:
             what, files = EXPLANATIONS[function_name]
-            message = f"{message} || WHAT IS HAPPENING: {what}. || FILES: {files}."
-        print(
-            f"{timestamp}.{milliseconds:03d} [{level:<7}] [pid {os.getpid()} {threading.current_thread().name}] {function_name}: {hide_secrets(str(message))}",
-            flush=True,
-        )  # console
+            details += f"\n    What is happening: {what}.\n    Files involved: {files}."
+        print(hide_secrets(f"{text}\n{details}"), flush=True)
 
 
 # ---------------- Detailed logging ----------------
@@ -992,12 +987,15 @@ def log_progress():
     runtime_state.progress_logged = now
     write_log_message(
         "INFO",
-        f"PROGRESS: {runtime_state.finished} PDF(s) finished, {len(jobs)} in progress, "
-        f"{len(waiting)} waiting in the queue (more may be found later)",
+        f"Compression is still running. I have finished {runtime_state.finished} PDF(s) "
+        f"since I started, I am working on {len(jobs)} right now, and {len(waiting)} "
+        "more are waiting in line. I may find more PDFs later.",
     )
     for name, (path, step, since) in sorted(current_steps.copy().items()):
         write_log_message(
-            "INFO", f"PROGRESS {name}: {step} '{path}' for {int(now - since)}s"
+            "INFO",
+            f"Worker {name} has been {step} '{path}' for "
+            f"{format_duration(int(now - since))}.",
         )
 
 
@@ -2020,12 +2018,13 @@ def get_next_retry_delay(delay):  # following pause
 # What it does and why: Pauses after a failure, so a temporary problem has time to
 #   clear.
 # Files used or changed: none.
-def wait_before_retry(delay):  # pause between attempts
+def wait_before_retry(delay):
     write_log_message(
         "INFO",
-        f"Waiting {delay}s before trying again (the wait doubles after each failure, up to {configuration.NETWORK_RETRY_MAX_DELAY_SECONDS}s)",
-    )  # announce
-    if stopping.wait(delay):  # wait, but leave at once on shutdown
+        f"That did not work, so I will wait {format_duration(delay)} and then try again. "
+        "Nothing is lost while I wait.",
+    )
+    if stopping.wait(delay):
         raise StopSignal()
 
 
@@ -2131,26 +2130,21 @@ def log_statistics():  # totals so far
 # What it does and why: A regular sign that the script is alive, with batch size and
 #   free disk space.
 # Files used or changed: reads disk usage only.
-def log_heartbeat_if_due(files, size, age):  # periodic sign of life
-    current_time = get_current_time()  # now
-    if (
-        current_time - runtime_state.last_heartbeat < configuration.HEARTBEAT_SECONDS
-    ):  # too early
-        return  # nothing to do
-    runtime_state.last_heartbeat = current_time  # restart the interval
+def log_heartbeat_if_due(files, size, age):
+    now = get_current_time()
+    if now - runtime_state.last_heartbeat < configuration.HEARTBEAT_SECONDS:
+        return
+    runtime_state.last_heartbeat = now
     write_log_message(
         "INFO",
-        f"HEARTBEAT (still running): next batch holds {files} of {configuration.MAX_BATCH_SIZE} files, {format_bytes(size)} of {format_bytes(configuration.MAX_BATCH_BYTES)}",
-    )  # batch
-    write_log_message(
-        "INFO",
-        f"HEARTBEAT: {format_duration(age)} since the last push; a push is forced at {format_duration(configuration.MAX_SECONDS_BETWEEN_PUSHES)}",
-    )  # timer
-    write_log_message(
-        "INFO",
-        f"HEARTBEAT: free disk space: repository {get_available_megabytes('.')} MB, temporary folder {get_available_megabytes(runtime_state.work_directory)} MB",
-    )  # disk
-    log_statistics()  # totals
+        f"I am still running. The next batch has {files} of "
+        f"{configuration.MAX_BATCH_SIZE} files ({format_bytes(size)} of "
+        f"{format_bytes(configuration.MAX_BATCH_BYTES)}). The last batch was committed "
+        f"{format_duration(age)} ago, and a new one is committed after at most "
+        f"{format_duration(configuration.MAX_SECONDS_BETWEEN_PUSHES)}. Free disk space "
+        f"here is {get_available_megabytes('.')} MB.",
+    )
+    log_statistics()
 
 
 # ---------------- Startup checks ----------------
@@ -3639,7 +3633,10 @@ def commit_staged_batch():  # record the batch
     for path in paths:  # each file
         write_log_message("DEBUG", f"This commit includes: {path}")  # list it
     identity = get_identity()
-    write_log_message("INFO", f"Saving the staged files as a commit: {message}")
+    write_log_message(
+        "INFO",
+        f"I am now saving the staged files as a commit on this computer. Commit message: {message}",
+    )
     try:
         commit_id = runtime_state.repository.get_worktree().commit(
             message=message.encode(), author=identity, committer=identity
@@ -3648,7 +3645,7 @@ def commit_staged_batch():  # record the batch
         raise FatalError(f"Git commit failed: {error}")
     write_log_message(
         "INFO",
-        f"Commit {commit_id.decode()[:7]} created on this computer (not uploaded yet)",
+        f"Commit {commit_id.decode()[:7]} was created on this computer. It is NOT pushed to the remote yet; the upload thread will push it next.",
     )
 
 
@@ -3828,9 +3825,9 @@ def check_internet():
     write_log_message(
         ("INFO" if online else "WARN") if changed else "DEBUG",
         (
-            "Internet is UP"
+            "The internet is working, so I can push your commits to the remote."
             if online
-            else "Internet is DOWN: compressing only, not pushing"
+            else "There is no internet. I will keep compressing and committing, and push when the connection comes back."
         ),
     )
     if online:
@@ -3915,7 +3912,7 @@ def push_oldest_commit():
     short = commit_id.decode()[:7]
     write_log_message(
         "INFO",
-        f"===== PUSH STARTING: commit {short}, {len(changed)} file(s), {format_bytes(size)} =====",
+        f"I am starting to push commit {short} to the remote. It has {len(changed)} file(s), {format_bytes(size)} in total. Please wait until I say the push is complete.",
     )
     started = get_current_time()
     status, _ = run_in_worker_process(
@@ -3937,7 +3934,7 @@ def push_oldest_commit():
         runtime_state.bytes_pushed += size
     write_log_message(
         "SUCCESS",
-        f"===== PUSH COMPLETE: commit {short} is on the remote; took {get_current_time() - started}s =====",
+        f"The push worked: commit {short} is now on the remote. It took {format_duration(get_current_time() - started)}.",
     )
     return True
 
@@ -3965,7 +3962,7 @@ def push_in_background():
         failures += 1
         write_log_message(
             "WARN",
-            f"Push attempt {failures} failed; the commit stays safe on this computer",
+            f"Push attempt {failures} did not work, so this commit is NOT on the remote yet. It is safe on this computer and I will try again.",
         )
         if 0 < configuration.NETWORK_MAX_ATTEMPTS <= failures:
             raise FatalError(f"Pull/push still failing after {failures} attempts.")
@@ -4177,52 +4174,67 @@ def log_overview(files, size, age):
 # Files used or changed: reads repository status.
 @with_git_lock
 def log_completion_status():
-    changed = get_paths_with_status(WORKTREE_CHANGED | WORKTREE_DELETED)
     failed, to_compress, others, too_large = [], set(waiting), 0, 0
     to_compress.update(path for path, thread in jobs.items() if thread.is_alive())
-    for path in changed:
+    for path in get_paths_with_status(WORKTREE_CHANGED | WORKTREE_DELETED):
         signature = get_file_signature(path)
         if is_pdf(path) and signature:
             if runtime_state.skipped_pdfs.get(path) == signature:
-                failed.append(path)  # given up on until the file changes
+                failed.append(path)
             else:
                 to_compress.add(path)
         elif signature and signature[1] > configuration.GITHUB_MAX_FILE_BYTES:
             too_large += 1
         else:
-            others += 1  # other changes and deletions not staged yet
-    if to_compress:
-        runtime_state.status_message = None  # still busy
-        return
+            others += 1
+    repository = runtime_state.repository
+    tracking = repository.refs[get_upstream_branch().tracking]
     staged = count_staged_files()
-    tracking = runtime_state.repository.refs[get_upstream_branch().tracking]
-    unpushed = count_commits(runtime_state.repository.head(), tracking)
+    unpushed = count_commits(repository.head(), tracking)
+    too_large = max(too_large, runtime_state.oversized)
     level = "INFO"
-    if staged or unpushed or others:
-        if not runtime_state.online:
-            reason = "there is no internet"
-        elif unpushed:
-            reason = "the upload is in progress or about to be retried"
-        else:
-            reason = "they are waiting for the next batch"
+
+    if to_compress:
         message = (
-            f"COMPRESSION COMPLETE, NOT UPLOADED YET: no files are left to compress. "
-            f"{staged} file(s) to commit, {others} change(s) to stage, "
-            f"{unpushed} commit(s) to push; {reason}"
+            f"WE STILL NEED TO COMPRESS: {len(to_compress)} PDF(s) are not finished yet. "
+            "Some may still be downloading."
+        )
+        if staged or unpushed:
+            message += (
+                f" Also, not everything is pushed: {staged} file(s) are waiting to be "
+                f"committed and {unpushed} commit(s) are waiting to be pushed."
+            )
+    elif staged or unpushed or others:
+        message = (
+            "COMPRESSED BUT NOT PUSHED: no PDFs are left to compress, but not "
+            f"everything is on the remote yet. {others} change(s) still need staging, "
+            f"{staged} file(s) are waiting to be committed, and {unpushed} commit(s) "
+            "are waiting to be pushed."
+        )
+        if not runtime_state.online:
+            message += " There is no internet, so I will push when it comes back."
+    elif failed or too_large:
+        level = "WARN"
+        message = (
+            "NOT EVERYTHING IS PUSHED: nothing else is waiting, but some files could "
+            "not be uploaded (details below)."
         )
     else:
         level = "SUCCESS"
         message = (
-            "ALL DONE: there are no additional files left for compression and upload. "
-            "Waiting for new or changed files"
+            "ALL PUSHED: there is nothing left to compress, commit or push. "
+            "I am now waiting for new or changed files."
         )
-    if failed or too_large or runtime_state.oversized:
+    if failed:
         level = "WARN"
-        message = message.replace("ALL DONE:", "NOTHING LEFT TO DO, WITH EXCEPTIONS:")
         message += (
-            f". NOT uploaded: {len(failed)} PDF(s) that could not be processed "
-            f"{sorted(failed)[:5]}, {max(too_large, runtime_state.oversized)} file(s) too large"
+            f" {len(failed)} PDF(s) could not be processed and are NOT uploaded, "
+            f"for example: {sorted(failed)[:5]}."
         )
+    if too_large:
+        level = "WARN"
+        message += f" {too_large} file(s) are too large to upload."
+
     now = get_current_time()
     if (
         message == runtime_state.status_message
@@ -4230,11 +4242,6 @@ def log_completion_status():
     ):
         return
     runtime_state.status_message, runtime_state.status_logged = message, now
-    if staged and not unpushed:  # say when the batch goes out
-        left = configuration.MAX_SECONDS_BETWEEN_PUSHES - (
-            now - runtime_state.last_push
-        )
-        message += f" (commits in at most {format_duration(max(left, 0))})"
     write_log_message(level, message)
 
 
